@@ -13,7 +13,7 @@
 
 import { afterStages, onStageError } from '../core/compile.js';
 import { CODES } from '../core/errors.js';
-import { intercept } from '../core/eval.js';
+import { evaluate, intercept } from '../core/eval.js';
 import { defineNode, defineSyntax, syntaxOf } from '../core/registry.js';
 import { checkSomeScope } from './some/scope.js';
 
@@ -87,6 +87,55 @@ const declare = (literal, env) => [env.without(literal.vars.map((v) => v.name))]
 defineNode('Some', declare);
 intercept('literal', 'Some', (literal, env) => declare(literal, env));
 
+// A declared local may first occur as the index of a ref in the same term that also mentions it bare:
+// `some foo; foo == input.foos[foo]` binds foo by enumerating the ref, as OPA's safety rewrite does, even
+// though the bare mention stands first. The core evaluates a call's arguments (and a collection's items)
+// left to right, so a bare unbound mention would yield nothing before the ref can bind it. When a term has
+// both, the ref-bearing part is evaluated first and the whole term then under the env it bound; every other
+// term is the core's as before. The special builtins bind their own arguments and are left alone.
+const SPECIALS = new Set(['eq', 'assign', 'internal.member_2', 'internal.member_3']);
+
+function indexVarIn(term, name) {
+  if (term === null || typeof term !== 'object') return false;
+  switch (term.kind) {
+    case 'Ref':
+      return term.path.some((segment) => (segment.kind === 'Var' && segment.name === name)
+        || indexVarIn(segment, name)) || indexVarIn(term.head, name);
+    case 'Call':
+      return term.args.some((arg) => indexVarIn(arg, name));
+    case 'ArrayTerm':
+    case 'SetTerm':
+      return term.items.some((item) => indexVarIn(item, name));
+    case 'ObjectTerm':
+      return term.entries.some(([key, value]) => indexVarIn(key, name) || indexVarIn(value, name));
+    case 'Template':
+      return term.parts.some((part) => typeof part !== 'string' && indexVarIn(part, name));
+    default:
+      return false;
+  }
+}
+
+function* bindingFirst(term, parts, env, next) {
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (part.kind !== 'Var' || env.lookup(part.name) !== undefined) continue;
+    const binder = parts.find((other, j) => j !== i && indexVarIn(other, part.name));
+    if (binder === undefined) continue;
+    for (const [, bound] of evaluate(binder, env)) {
+      if (bound.lookup(part.name) !== undefined) yield* evaluate(term, bound);
+    }
+    return;
+  }
+  yield* next();
+}
+
+intercept('node', 'Call', (term, env, next) => {
+  if (term.target?.kind === 'builtin' && SPECIALS.has(term.target.name)) return next();
+  return bindingFirst(term, term.args, env, next);
+});
+intercept('node', 'ArrayTerm', (term, env, next) => bindingFirst(term, term.items, env, next));
+intercept('node', 'SetTerm', (term, env, next) => bindingFirst(term, term.items, env, next));
+
 afterStages(checkSomeScope);
 
 // OPA rewrites the locals before it looks for conflicting rules, undefined functions, unsafe variables,
@@ -95,7 +144,17 @@ afterStages(checkSomeScope);
 const LATER = new Set(['rego_unsafe_var_error', 'rego_type_error', 'rego_recursion_error']);
 
 onStageError((name, error, program) => {
-  if (name === 'modules' && LATER.has(error?.code)) checkSomeScope(program);
+  if (name === 'modules' && LATER.has(error?.code)) {
+    const headRewrites = checkSomeScope(program);
+    // `q := data if { some data; data = 8 }`: the modules stage's recursion check read the head's `data`
+    // as the whole document, itself included, before this walk could rewrite it to the declared local.
+    // When the rewrite is in that rule's head, the refusal is none of OPA's and compilation goes on; a
+    // recursion with no shadowed root in its head stands.
+    if (error?.code === CODES.recursion) {
+      const rule = /^rule data\.(?:[^ ]+\.)?([^ .]+) is recursive/.exec(error.message ?? '');
+      if (rule !== null && headRewrites.has(rule[1])) return true;
+    }
+  }
   // An unused declaration is reported only when no declaration conflict stands (`x := 1; some x` is the
   // conflict, not the unused local), so that refusal of the `locals` stage is asked after this walk.
   if (name === 'locals' && /^declared var .* unused$/.test(error?.message ?? '')) checkSomeScope(program);
