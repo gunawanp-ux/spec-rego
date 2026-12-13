@@ -19,3 +19,9 @@
 
 The unused declaration and the shadowed function are the `locals` stage's checks (L012-assign), which already
 ran on a copy of the program.
+
+- A declared local first mentioned bare in a term that also holds it as a ref index (`foo == input.foos[foo]`)
+  is bound by enumerating that ref, as OPA's safety rewrite binds it: the leaf intercepts a call's and a
+  collection's evaluation to run the ref-bearing part first when a bare mention is still unbound, and leaves
+  every other term to the core. A head naming a shadowed root (`q := data if { some data; … }`) is likewise
+  not the recursion the modules stage reads it as before the rewrite.
