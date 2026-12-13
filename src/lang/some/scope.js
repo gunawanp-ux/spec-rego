@@ -32,6 +32,11 @@ class Scope {
     this.stack = [new Map()];
     this.roots = new Set();
     this.errors = [];
+    // Rule head names whose value a shadowed root was rewritten in, shared with every nested scope: the
+    // modules stage's recursion check reads the head before this walk runs, so a head that named the whole
+    // `data` document only because the local shadowed it is refused as recursive there (see some.js).
+    this.headRewrites = new Set();
+    this.inHead = null;
   }
 
   current() {
@@ -132,6 +137,7 @@ class Scope {
 
   ref(node) {
     if (isRootRef(node) && this.roots.has(node.head.name)) {
+      if (this.inHead !== null) this.headRewrites.add(this.inHead);
       return { kind: 'Var', name: node.head.name, text: node.text };
     }
     if (node.head.kind === 'Var') {
@@ -230,11 +236,14 @@ class Scope {
     for (let link = rule; link !== null && link !== undefined; link = link.else) {
       const scope = new Scope();
       scope.errors = this.errors;
+      scope.headRewrites = this.headRewrites;
       for (const arg of link.args ?? []) scope.argument(arg);
       scope.body(link.body);
+      scope.inHead = link.ref.head.name;
       link.ref.path = link.ref.path.map((segment) => scope.term(segment));
       if (link.key !== null && link.key !== undefined) link.key = scope.term(link.key);
       if (link.value !== null && link.value !== undefined) link.value = scope.term(link.value);
+      scope.inHead = null;
     }
   }
 
@@ -266,8 +275,10 @@ export function checkSomeScope(program) {
   for (const { module } of ordered) for (const rule of module.rules) scope.rule(rule);
   const query = new Scope();
   query.errors = scope.errors;
+  query.headRewrites = scope.headRewrites;
   query.body(program.query);
   if (scope.errors.length > 0) {
     throw compileErrors(scope.errors.map((message) => ({ code: CODES.compile, message })));
   }
+  return scope.headRewrites;
 }
