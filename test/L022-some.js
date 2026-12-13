@@ -93,6 +93,26 @@ test('what cannot be declared', () => {
   }
 });
 
+test('a bare mention before the ref that binds it still enumerates the ref', () => {
+  assert.equal(
+    run('some x; x < input.a[x]', { input: '{"a":[2,0,5]}' }),
+    '[{"bindings":{"x":0},"expressions":[{"text":"some x","value":true},{"text":"x < input.a[x]","value":true}]},'
+      + '{"bindings":{"x":2},"expressions":[{"text":"some x","value":true},{"text":"x < input.a[x]","value":true}]}]',
+  );
+  assert.equal(
+    run('some x; y := [x, input.a[x]]; y', { input: '{"a":[10,20]}' }),
+    '[{"bindings":{"x":0,"y":[0,10]},"expressions":[{"text":"some x","value":true},'
+      + '{"text":"y := [x, input.a[x]]","value":true},{"text":"y","value":[0,10]}]},'
+      + '{"bindings":{"x":1,"y":[1,20]},"expressions":[{"text":"some x","value":true},'
+      + '{"text":"y := [x, input.a[x]]","value":true},{"text":"y","value":[1,20]}]}]',
+  );
+  // A recursion no shadowed root explains still stands.
+  assert.throws(
+    () => rego({ modules: ['package t\nq := data.t.q if { some data; data = 8 }'], query: 'data.t.q' }),
+    (err) => err.code === 'rego_recursion_error',
+  );
+});
+
 test('some … in still parses while its leaf is a stub', () => {
   assert.equal(
     run('some x in input.a; x'),
